@@ -89,12 +89,12 @@ def run(spark: SparkSession, name: str, paths: dict[str, str]) -> None:
     sc.setJobGroup("", "")
 
 
-def run_all(log_dir: Path, scale: int) -> Path:
+def run_all(log_dir: Path, scale: int, only: list[str] | None = None) -> Path:
     data = Path(tempfile.mkdtemp(prefix="sparkcost_"))
     spark = session(log_dir)
     try:
         paths = write_inputs(spark, data, scale)
-        for name in WORKLOADS:
+        for name in only or WORKLOADS:
             run(spark, name, paths)
     finally:
         spark.stop()
