@@ -2,9 +2,13 @@
 can attribute every task back to the workload (and team) that caused it."""
 from __future__ import annotations
 
+import shutil
+import tempfile
 from pathlib import Path
 
 from pyspark.sql import SparkSession, functions as F
+
+from sparkcost.eventlog import latest_log
 
 # workload -> (team, planted problem or None)
 WORKLOADS = {
@@ -66,10 +70,11 @@ def run(spark: SparkSession, name: str, paths: dict[str, str]) -> None:
         u = usage.withColumnRenamed("subscriber_id", "real_id").withColumnRenamed("skewed_subscriber_id", "subscriber_id")
         u.join(subs, "subscriber_id").groupBy("plan_id").agg(F.sum("mb")).write.mode("overwrite").format("noop").save()
     elif name in ("join_without_broadcast", "join_with_broadcast"):
-        p = F.broadcast(plans) if name.endswith("with_broadcast") else plans
-        subs.join(p, "plan_id").groupBy("plan_id").agg(F.avg("price")).write.mode("overwrite").format("noop").save()
-        usage.join(subs.join(p, "plan_id").select("subscriber_id", "price"), "subscriber_id") \
-            .agg(F.sum(F.col("mb") * F.col("price"))).collect()
+        # subscribers with their plan price is a 200k-row dimension: small enough to send to every task
+        dim = subs.join(F.broadcast(plans), "plan_id").select("subscriber_id", "price")
+        if name.endswith("with_broadcast"):
+            dim = F.broadcast(dim)
+        usage.join(dim, "subscriber_id").agg(F.sum(F.col("mb") * F.col("price"))).collect()
     elif name in ("reused_without_cache", "reused_with_cache"):
         heavy = usage.filter("mb > 100").withColumn("gb", F.col("mb") / 1024)
         if name.endswith("with_cache"):
@@ -82,3 +87,16 @@ def run(spark: SparkSession, name: str, paths: dict[str, str]) -> None:
         wide = usage.select("*", *[(F.col("mb") * i).alias(f"c{i}") for i in range(12)])
         wide.repartition(2).sortWithinPartitions("mb").write.mode("overwrite").format("noop").save()
     sc.setJobGroup("", "")
+
+
+def run_all(log_dir: Path, scale: int) -> Path:
+    data = Path(tempfile.mkdtemp(prefix="sparkcost_"))
+    spark = session(log_dir)
+    try:
+        paths = write_inputs(spark, data, scale)
+        for name in WORKLOADS:
+            run(spark, name, paths)
+    finally:
+        spark.stop()
+        shutil.rmtree(data, ignore_errors=True)
+    return latest_log(log_dir)
